@@ -19,7 +19,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 ## 2. Detailed Fixes for Common Errors
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
-- **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
+- **On NVIDIA GPUs (Windows; the shader heap does not apply under Wine/Proton):** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
   - **Fix:** Open **PowerShell as Administrator** and run one command:
     ```powershell
     & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
