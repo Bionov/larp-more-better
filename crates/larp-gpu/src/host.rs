@@ -1210,6 +1210,14 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// For a test in a process of its own: `started` submissions, `finished` of
+/// them finished.
+#[cfg(test)]
+pub(crate) fn submissions_for_test(started: u64, finished: u64) {
+    STARTED.store(started, Ordering::Release);
+    FINISHED.store(finished, Ordering::Release);
+}
+
 /// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
 /// per run, so device creation and the pipeline watchdog see one answer.
 pub(crate) fn d3d12_debug_on() -> bool {
@@ -22139,6 +22147,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
