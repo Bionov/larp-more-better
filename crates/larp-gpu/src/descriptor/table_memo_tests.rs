@@ -1119,7 +1119,7 @@ fn placed_texture_changes_preserve_only_pure_buffer_answers() {
 
 type Stage = (crate::pipeline::host::Plan, crate::pipeline::Translated);
 
-fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
+pub(super) fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
     let plan = crate::pipeline::host::Plan {
         lists: true,
         needs_t252: true,

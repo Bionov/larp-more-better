@@ -5414,22 +5414,68 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A buffer of `bytes` zeros in `pool`, named `what`, and its GPU address;
+/// `None` if it could not be made.
+fn zeros_of(bytes: u64, pool: crate::hostmem::Pool, what: &'static str) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || what.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// The value of `cell`, made by the first `make` that succeeds. A failed one
+/// (no memory just then) is tried again from the next `frame` on, not at
+/// every draw of this one: `failed` holds the frame it failed in plus one.
+/// Two asks racing may both make; one value is kept.
+fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Ordering::Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Ordering::Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
+/// A buffer of zeros of 64 KiB that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and the most a constant buffer view
+/// reaches. Its GPU address, or `None` if it could not be made
+/// ([`kept_once`]).
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(NULL_PAGE, crate::hostmem::Pool::Copies, "zeros for views at a null address")
+    })
+    .map(|z| z.1)
+}
+
+/// The bytes of a table shaders index by view heap slot (`SLOT_STRIDES`,
+/// `SLOT_SHIFTS` of `larp_shader::emit`): a dword for each slot they can name.
+const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// The zeros a shader that picks buffers by view heap slot reads as its
+/// tables when no view heap is set. A root view has no size, so they cover
+/// every slot: [`zeros`] would be read past its end. The GPU address, or
+/// `None` if it could not be made ([`kept_once`]).
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(HEAP_TABLE_BYTES, crate::hostmem::Pool::Bind, "zeros for the tables of a view heap that is not set")
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -6494,6 +6540,43 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed make is tried again, but not in the frame it failed in; a
+    /// value once made is kept.
+    #[test]
+    fn a_failed_make_is_retried_next_frame_and_a_made_value_is_kept() {
+        // Frame 0 is a frame like any other.
+        for first in [0, 5] {
+            let cell = std::sync::OnceLock::new();
+            let failed = AtomicU64::new(0);
+            let mut makes = 0;
+            let mut ask = |frame: u64, value: Option<u32>| {
+                kept_once(&cell, &failed, frame, || {
+                    makes += 1;
+                    value
+                })
+                .copied()
+            };
+            assert_eq!(ask(first, None), None);
+            assert_eq!(ask(first, Some(7)), None, "not again in the same frame");
+            assert_eq!(ask(first + 1, None), None);
+            assert_eq!(ask(first + 1, Some(7)), None);
+            assert_eq!(ask(first + 3, Some(7)), Some(7));
+            assert_eq!(ask(first + 3, Some(9)), Some(7));
+            assert_eq!(ask(first + 4, None), Some(7));
+            assert_eq!(makes, 3);
+        }
+    }
+
+    /// A shader clamps its heap index to `SLOT_STRIDES_COUNT - 1` and reads
+    /// that dword through a root view, which has no size.
+    #[test]
+    fn the_zeros_of_a_heap_table_hold_every_index_a_shader_can_name() {
+        let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        assert!((last + 1) * 4 <= HEAP_TABLE_BYTES);
+        // The 64 KiB buffer of zeros would not do.
+        assert!(HEAP_TABLE_BYTES > NULL_PAGE);
+    }
 
     #[test]
     fn fault_lookup_skips_either_busy_shadow_table() {
