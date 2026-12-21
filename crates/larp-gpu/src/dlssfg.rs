@@ -2258,6 +2258,13 @@ fn fg_spin_margin() -> Duration {
     })
 }
 
+/// How long a timer wait sleeps, and whether it then spins to the deadline.
+/// Only a real deadline earns the spin tail: a poll for the generated picture
+/// may sleep late, and spinning it would keep a core busy until it is made.
+fn pacer_wait_plan(duration: Duration, spin: Duration, allow_spin: bool) -> (Duration, bool) {
+    if allow_spin { (duration.saturating_sub(spin), true) } else { (duration, false) }
+}
+
 struct PacerTimer(windows_sys::Win32::Foundation::HANDLE);
 
 impl PacerTimer {
@@ -2270,12 +2277,11 @@ impl PacerTimer {
         (!handle.is_null()).then_some(Self(handle))
     }
 
-    fn wait(&self, deadline: Instant, wake: usize) {
+    fn wait(&self, deadline: Instant, wake: usize, allow_spin: bool) {
         use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForMultipleObjects};
         let duration = deadline.saturating_duration_since(Instant::now());
-        let spin = fg_spin_margin();
-        let sleep = duration.saturating_sub(spin);
+        let (sleep, spin_tail) = pacer_wait_plan(duration, fg_spin_margin(), allow_spin);
         if !sleep.is_zero() {
             let ticks = -((sleep.as_nanos() / 100).max(1) as i64);
             // SAFETY: the relative due time and both handles remain valid for the wait.
@@ -2288,7 +2294,7 @@ impl PacerTimer {
             }
         }
         // Instant is backed by QPC on Windows.
-        while Instant::now() < deadline {
+        while spin_tail && Instant::now() < deadline {
             std::hint::spin_loop();
         }
     }
@@ -5040,7 +5046,7 @@ fn pacer() {
     let wait = |guard: std::sync::MutexGuard<'static, Option<Presenting>>, deadline: Instant, allow_spin: bool| {
         if let Some(timer) = &timer {
             drop(guard);
-            timer.wait(deadline, wake);
+            timer.wait(deadline, wake, allow_spin);
             held(&PRESENTING)
         } else {
             wait_without_timer(
@@ -6060,6 +6066,48 @@ fn fg_spin_us_parses_default_and_clamps_range() {
     assert_eq!(parse_fg_spin_us(Some("1200")), 1200);
     assert_eq!(parse_fg_spin_us(Some("3000")), 3000);
     assert_eq!(parse_fg_spin_us(Some("9999")), 3000);
+}
+
+#[cfg(test)]
+#[test]
+fn pacer_wait_plan_spins_only_to_a_real_deadline() {
+    let (spin, far) = (Duration::from_micros(750), Duration::from_millis(5));
+    assert_eq!(pacer_wait_plan(MADE_POLL, spin, false), (MADE_POLL, false));
+    assert_eq!(pacer_wait_plan(far, spin, false), (far, false));
+    assert_eq!(pacer_wait_plan(MADE_POLL, spin, true), (Duration::ZERO, true));
+    assert_eq!(pacer_wait_plan(far, spin, true), (Duration::from_micros(4_250), true));
+    assert_eq!(pacer_wait_plan(far, Duration::ZERO, true), (far, true));
+}
+
+#[cfg(test)]
+#[test]
+fn polling_for_the_generated_picture_does_not_keep_a_core_busy() {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThread, GetThreadTimes};
+    fn cpu() -> Duration {
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: a pseudo-handle for this thread and four live outputs.
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+        assert_ne!(ok, 0);
+        let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+    let Some(timer) = PacerTimer::new() else { return };
+    // SAFETY: unnamed, initially unsignaled auto-reset event, closed below.
+    let wake = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    assert!(!wake.is_null());
+    let (before, started) = (cpu(), Instant::now());
+    let mut polls = 0u32;
+    while started.elapsed() < Duration::from_millis(200) {
+        timer.wait(Instant::now() + MADE_POLL, wake as usize, false);
+        polls += 1;
+    }
+    let (used, waited) = (cpu() - before, started.elapsed());
+    // SAFETY: the event's only owner, no wait left on it.
+    unsafe { CloseHandle(wake) };
+    println!("pacer poll: cpu {used:?} over {waited:?}, {polls} polls, {:?} each", waited / polls);
+    assert!(used < waited / 2, "cpu {used:?} over {waited:?}");
 }
 
 /// Streamline `mvecScale` from FidelityFX pixel-space motion-vector scale and
