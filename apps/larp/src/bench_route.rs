@@ -1024,6 +1024,13 @@ pub fn on_script_tick(base: usize) {
     }
 }
 
+/// The arguments that set the weather at once and hold it: (weather, now, hold, blend, seconds,
+/// flags, bool). Without `hold` the title only moves its seasonal schedule to a day with this
+/// weather, and changes nothing when the season has none.
+fn weather_args(hash: u32) -> [u64; 7] {
+    [u64::from(hash), 1, 1, 0, float_bits(0.0), 0, 0]
+}
+
 unsafe fn apply_conditions(base: usize, s: &mut State, zone: usize, t: f32) {
     let z = &s.route.zones[zone];
     while let Some(ev) = z.clock.get(s.clock_done) {
@@ -1046,11 +1053,7 @@ unsafe fn apply_conditions(base: usize, s: &mut State, zone: usize, t: f32) {
         }
         if ev.hash != 0 {
             let _ = unsafe {
-                call_native(
-                    base,
-                    SET_WEATHER_TYPE,
-                    &[u64::from(ev.hash), 1, 0, 1, float_bits(0.0), 0, 0],
-                )
+                call_native(base, SET_WEATHER_TYPE, &weather_args(ev.hash))
             };
         }
         s.weather_done += 1;
@@ -1645,6 +1648,12 @@ mod tests {
         assert!(parse_route("point 0 1 2 3 0 0\n").is_err());
         assert!(parse_route("zone a\npoint 5 0 0 0 0 0\npoint 2 1 1 1 0 0\n").is_err());
         assert!(parse_route("fixed_dt 0\nzone a\npoint 0 0 0 0 0 0\npoint 1 1 0 0 0 0\n").is_err());
+    }
+
+    #[test]
+    fn a_route_holds_its_weather() {
+        let rain = larp_weather::brain::hash::RAIN;
+        assert_eq!(weather_args(rain), [u64::from(rain), 1, 1, 0, 0, 0, 0]);
     }
 
     #[test]

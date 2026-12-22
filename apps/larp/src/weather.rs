@@ -585,9 +585,12 @@ fn watchdog_policy(
     is_scripted_only_lock: bool,
     recent_mission: bool,
     recent_save: bool,
+    bench_route: bool,
 ) -> Option<(f32, &'static str)> {
     let has_lock = force_type >= 0 || frozen != 0;
+    // A bench route holds the weather it asked for until it ends.
     if !has_lock
+        || bench_route
         || cur_ci >= 4
         || is_mission_or_preset_active(on_mission, active_presets)
         || release_in_flight
@@ -1312,6 +1315,7 @@ extern "system" fn hook_update_dynamic() {
                 is_scripted_only_lock,
                 recent_mission,
                 recent_save,
+                crate::bench_route::active(),
             ) {
                 if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
                     wd.tracked_lock_type = force_type;
@@ -1814,26 +1818,29 @@ mod tests {
     #[test]
     fn watchdog_protects_scripted_hurricane_but_releases_orphans() {
         // Active mission, preset, or special cycle >= 4: never release.
-        assert_eq!(watchdog_policy(1, 1, 0, false, false, 42, 0, true, false, false), None);
-        assert_eq!(watchdog_policy(1, 0, 1, false, false, 42, 0, true, false, false), None);
-        assert_eq!(watchdog_policy(4, 0, 0, false, false, 42, 0, true, true, false), None);
+        assert_eq!(watchdog_policy(1, 1, 0, false, false, 42, 0, true, false, false, false), None);
+        assert_eq!(watchdog_policy(1, 0, 1, false, false, 42, 0, true, false, false, false), None);
+        assert_eq!(watchdog_policy(4, 0, 0, false, false, 42, 0, true, true, false, false), None);
         // Scripted-only hurricane in free roam without a recent mission end: protected.
-        assert_eq!(watchdog_policy(1, 0, 0, false, false, 42, 0, true, false, false), None);
-        assert_eq!(watchdog_policy(1, 0, 0, false, false, 42, 0, true, false, true), None);
+        assert_eq!(watchdog_policy(1, 0, 0, false, false, 42, 0, true, false, false, false), None);
+        assert_eq!(watchdog_policy(1, 0, 0, false, false, 42, 0, true, false, true, false), None);
         // Scripted-only lock left behind right after a mission/preset ended: 15 s grace.
         assert_eq!(
-            watchdog_policy(1, 0, 0, false, false, 42, 0, true, true, false),
+            watchdog_policy(1, 0, 0, false, false, 42, 0, true, true, false, false),
             Some((POST_MISSION_GRACE_SEC, "post-mission grace elapsed"))
         );
         // Seasonal orphaned lock in free roam / after save: normal timers apply.
         assert_eq!(
-            watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, true),
+            watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, true, false),
             Some((POST_SAVE_GRACE_SEC, "post-save grace elapsed"))
         );
         assert_eq!(
-            watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, false),
+            watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, false, false),
             Some((FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"))
         );
+        // The same locks while a bench route plays: never release.
+        assert_eq!(watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, true, true), None);
+        assert_eq!(watchdog_policy(1, 0, 0, false, false, 5, 0, false, false, false, true), None);
     }
 
     #[test]
