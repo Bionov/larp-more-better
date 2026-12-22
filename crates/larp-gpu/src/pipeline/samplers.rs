@@ -559,12 +559,15 @@ mod tests {
     #[ignore = "needs an NVIDIA card"]
     fn blobs_are_taken_whatever_order_the_workers_met_the_samplers_in() {
         const DIR: &str = "LARP_TEST_SAMPLER_BLOBS";
-        // A shader the driver takes long to compile, through `TITLE[i]`.
-        let source = |i: usize| {
+        const SALT: &str = "LARP_TEST_SAMPLER_SALT";
+        // A shader the driver takes long to compile, through `TITLE[i]`. The
+        // salt makes it new to the driver's own disk cache, which would answer
+        // for the blobs.
+        let source = |i: usize, salt: &str| {
             format!(
                 "Texture2D<float4> t : register(t0); RWByteAddressBuffer o : register(u0); SamplerState s : register(s0);
                 [numthreads(8, 8, 1)] void main(uint3 d : SV_DispatchThreadID) {{
-                    float4 a = float4(d.xyz, {i}.5);
+                    float4 a = float4(d.xyz, {i}.5) + {salt}.0;
                     [unroll] for (int k = 0; k < 160; k++) {{
                         a = t.SampleLevel(s, a.xy * 0.01 + k, 0) * sin(a.yzwx + k * {i}.25) + cos(a.zwxy * k);
                         if (a.x > k * 0.5) a += exp2(a.w) * sqrt(abs(a.y));
@@ -574,20 +577,23 @@ mod tests {
             )
         };
         if let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) {
+            let salt = std::env::var(SALT).unwrap();
             let device = &crate::host::host().expect("a device").device;
             let later = dir.join("0.blob").exists();
+            // Kept to the end: the driver gives a released sampler's place away.
+            let mut kept = Vec::new();
             if later {
                 for w in TITLE[20..].iter().rev() {
-                    pipeline_with(device, w).expect("a worker's pipeline");
+                    kept.push(pipeline_with(device, w).expect("a worker's pipeline"));
                 }
             }
             let mut spent = std::time::Duration::ZERO;
             for i in 0..4 {
-                let code = crate::host::compile(&source(i), windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+                let code = crate::host::compile(&source(i, &salt), windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
                 let file = dir.join(format!("{i}.blob"));
                 let blob = std::fs::read(&file).unwrap_or_default();
                 let began = std::time::Instant::now();
-                let (_root, pipeline) = compute(device, &TITLE[i], &code, &blob).unwrap();
+                let (root, pipeline) = compute(device, &TITLE[i], &code, &blob).unwrap();
                 spent += began.elapsed();
                 if !later {
                     // SAFETY: a live pipeline; the blob's bytes are read before it is released.
@@ -597,6 +603,7 @@ mod tests {
                         std::fs::write(&file, bytes).unwrap();
                     }
                 }
+                kept.push((root, pipeline));
             }
             std::fs::write(dir.join(if later { "later" } else { "first" }), spent.as_micros().to_string()).unwrap();
             return;
@@ -605,15 +612,18 @@ mod tests {
             eprintln!("not NVIDIA under Wine; skipped");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("larp-sampler-blobs-{}", std::process::id()));
+        // Small enough for a shader's float to hold it whole.
+        let salt = (std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() & 0xff_ffff).to_string();
+        let dir = std::env::temp_dir().join(format!("larp-sampler-blobs-{salt}"));
         std::fs::create_dir_all(&dir).unwrap();
         let [first, later] = ["first", "later"].map(|run| {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--ignored", "--nocapture"])
                 .arg("pipeline::samplers::tests::blobs_are_taken_whatever_order_the_workers_met_the_samplers_in")
                 .env(DIR, &dir)
-                // The driver's own cache would answer for the blobs.
-                .env("__GL_SHADER_DISK_CACHE", "0")
+                .env(SALT, &salt)
+                // As in play: a blob holds what the driver compiled.
+                .env("VKD3D_CONFIG", "pipeline_library_app_cache")
                 .status()
                 .unwrap();
             assert!(status.success(), "{run}");
