@@ -981,8 +981,8 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
 }
 
 /// A slot is made of a registry texture only with a host view older than
-/// every list on the card: under Wine, or with `LARP_VIEW_AGE=1`
-/// ([`view_age_mode`]).
+/// every list on the card: under Wine where vkd3d-proton keeps its views
+/// apart from the slots, or with `LARP_VIEW_AGE=1` ([`view_age_mode`]).
 ///
 /// The host writes a slot from the CPU while lists sent before may still
 /// read it (a program that picks its textures by index reads whatever slot
@@ -1005,8 +1005,9 @@ pub(crate) fn view_age() -> bool {
     view_age_mode() == VIEW_AGE_HELD
 }
 
-/// [`view_age_mode`]: nothing is noted or held (native Windows, whose
-/// descriptors carry the whole view).
+/// [`view_age_mode`]: nothing is noted or held (native Windows, and
+/// vkd3d-proton over `VK_EXT_descriptor_heap`, whose descriptors carry the
+/// whole view).
 const VIEW_AGE_UNWATCHED: u8 = 0;
 /// [`view_age_mode`]: view ages are counted, nothing is held
 /// (`LARP_VIEW_AGE=0`, for an A/B).
@@ -1025,7 +1026,12 @@ pub(crate) fn view_age_mode() -> u8 {
     // or the variable says otherwise.)
     *MODE.get_or_init(|| {
         let wine = cfg!(not(test)) && crate::host::on_wine();
-        view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), wine)
+        let whole = wine && crate::host::host().is_some_and(|h| crate::host::slots_hold_views(&h.device));
+        let mode = view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), wine && !whole);
+        if whole && mode == VIEW_AGE_UNWATCHED {
+            tracing::info!("view age: not needed, slots hold whole views here (VK_EXT_descriptor_heap)");
+        }
+        mode
     })
 }
 
@@ -1035,16 +1041,16 @@ thread_local! {
     static TEST_VIEW_AGE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// The mode for `LARP_VIEW_AGE`'s value and whether we run under Wine:
-/// held under Wine, unwatched on Windows. An off word (`larp_core::switch`:
-/// `0`, `off`, `false`, `no`) counts only, an on word holds; unset, empty
-/// or any other value (warned of) leaves the platform's default.
-fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
+/// The mode for `LARP_VIEW_AGE`'s value and whether the host keeps its
+/// views `apart` from the slots: held then, else unwatched. An off word
+/// (`larp_core::switch`: `0`, `off`, `false`, `no`) counts only, an on word
+/// holds; unset, empty or any other value (warned of) leaves the default.
+fn view_age_mode_of(var: Option<&std::ffi::OsStr>, apart: bool) -> u8 {
     const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
     match larp_core::switch::word_in("LARP_VIEW_AGE", var, &WORDS) {
         Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
         Some(_) => VIEW_AGE_HELD,
-        None if wine => VIEW_AGE_HELD,
+        None if apart => VIEW_AGE_HELD,
         None => VIEW_AGE_UNWATCHED,
     }
 }
@@ -4357,8 +4363,8 @@ mod view_age_tests {
     }
 
     #[test]
-    fn held_under_wine_unwatched_on_windows_and_the_switch_decides_either_way() {
-        let mode = |v: Option<&str>, wine| view_age_mode_of(v.map(OsStr::new), wine);
+    fn held_where_views_are_apart_from_their_slots_and_the_switch_decides_either_way() {
+        let mode = |v: Option<&str>, apart| view_age_mode_of(v.map(OsStr::new), apart);
         assert_eq!(mode(None, true), VIEW_AGE_HELD);
         assert_eq!(mode(None, false), VIEW_AGE_UNWATCHED);
         assert_eq!(mode(Some("0"), true), VIEW_AGE_COUNTED);
@@ -4368,7 +4374,7 @@ mod view_age_tests {
         assert_eq!(mode(Some("0 "), true), VIEW_AGE_COUNTED);
         assert_eq!(mode(Some("OFF"), true), VIEW_AGE_COUNTED);
         assert_eq!(mode(Some(" on"), false), VIEW_AGE_HELD);
-        // Empty or no switch word: the platform's default.
+        // Empty or no switch word: the default.
         assert_eq!(mode(Some(""), true), VIEW_AGE_HELD);
         assert_eq!(mode(Some(""), false), VIEW_AGE_UNWATCHED);
         assert_eq!(mode(Some("maybe"), true), VIEW_AGE_HELD);
